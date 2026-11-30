@@ -1,0 +1,15 @@
+import fs from "node:fs";
+import { snapshot, campaignMetrics, overview, weeklyTrend, registrationPace, alerts } from "../lib/metrics.ts";
+import { DEFAULT_PLANS, DEFAULT_TASKS } from "../lib/seed-app.ts";
+const d = { ...JSON.parse(fs.readFileSync("data/original.json", "utf8")), tasks: DEFAULT_TASKS, campaign_plans: DEFAULT_PLANS, activity_log: [] };
+const s = snapshot(d);
+const cm = campaignMetrics(s);
+console.log("asOf", s.asOf, "dupes", s.dupes);
+for (const r of cm.rows) console.log(r.campaign_name.padEnd(22), r.spend_inr, r.identified_people, r.registrations, r.verified_visitors, r.show_rate, r.cost_per_visitor, r.health.label, r.bottleneck?.stage);
+console.log("totals", cm.totals.spend_inr, cm.totals.identified_people, cm.totals.registrations, cm.totals.verified_visitors, "unattr", cm.unattributed_visitors);
+const ov = overview(s); console.log(JSON.stringify({ phase: ov.phase, vs: ov.vs_target, proj: ov.projection, status: ov.actuals.registration_status }));
+const mid = snapshot(d, "2025-03-10"); const o2 = overview(mid);
+console.log("MID", o2.phase, o2.actuals.registrations, o2.actuals.spend_inr, JSON.stringify(o2.projection), mid.target?.target_version);
+console.log(alerts(mid).map(a => a.level + " " + a.title).join("\n"));
+console.log(weeklyTrend(s, "registrations").map(w => w.week_start + ":" + w.value).join(" "));
+console.log(registrationPace(mid).slice(0, 14).map(w => `${w.week_start} ${w.actual_cumulative}/${w.target_cumulative}`).join(" | "));
