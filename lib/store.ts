@@ -63,15 +63,22 @@ class SupabaseStore implements Store {
   kind = "supabase" as const;
   constructor(private sb: SupabaseClient) {}
   private async selectAll(table: TableName) {
-    const head = await this.sb.from(table).select("*", { count: "exact", head: true });
-    if (head.error) throw new Error(`${table}: ${head.error.message}`);
-    const total = head.count ?? 0;
+    // First page also returns the total count (a GET, so errors come back with a readable message).
+    const first = await this.sb.from(table).select("*", { count: "exact" }).order("_row", { ascending: true }).range(0, PAGE - 1);
+    if (first.error) {
+      const e = first.error as { message?: string; code?: string; hint?: string; details?: string };
+      const msg = e.message || e.details || e.hint || e.code || "request refused";
+      const help = /does not exist|relation|42P01|PGRST205/i.test(`${msg} ${e.code}`) ? " (the tables don't exist yet: run supabase/schema.sql in the Supabase SQL Editor)"
+        : /JWT|apikey|Invalid API key|401|permission|42501/i.test(`${msg} ${e.code}`) ? " (check SUPABASE_SERVICE_ROLE_KEY is the secret/service_role key)" : "";
+      throw new Error(`${table}: ${msg}${help}`);
+    }
+    const total = first.count ?? first.data?.length ?? 0;
     const pages = Math.ceil(total / PAGE);
-    const results = await Promise.all(
-      Array.from({ length: pages }, (_, i) => this.sb.from(table).select("*").order("_row", { ascending: true }).range(i * PAGE, i * PAGE + PAGE - 1)),
+    const rest = await Promise.all(
+      Array.from({ length: Math.max(0, pages - 1) }, (_, i) => this.sb.from(table).select("*").order("_row", { ascending: true }).range((i + 1) * PAGE, (i + 1) * PAGE + PAGE - 1)),
     );
-    const rows: Record<string, unknown>[] = [];
-    for (const r of results) { if (r.error) throw new Error(`${table}: ${r.error.message}`); rows.push(...(r.data ?? [])); }
+    const rows: Record<string, unknown>[] = [...(first.data ?? [])];
+    for (const r of rest) { if (r.error) throw new Error(`${table}: ${r.error.message || r.error.code}`); rows.push(...(r.data ?? [])); }
     return rows.map(({ _row, ...rest }) => rest);
   }
   async loadAll() {
