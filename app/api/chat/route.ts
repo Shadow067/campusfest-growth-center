@@ -3,7 +3,7 @@ import { runCopilot } from "@/lib/copilot";
 import { defaultAsOf } from "@/lib/metrics";
 import { ok, fail, body } from "@/lib/http";
 export const dynamic = "force-dynamic";
-export const maxDuration = 60;
+export const maxDuration = 300;
 export async function POST(req: Request) {
   try {
     const b = await body(req);
@@ -15,7 +15,12 @@ export async function POST(req: Request) {
   } catch (e) {
     const err = e as Error & { code?: string; status?: number };
     if (err.code === "no_key") return fail(err, 503);
-    const msg = /429|quota|rate/i.test(err.message) ? "The AI model is rate-limited right now. Wait a minute and try again." : err.message;
+    const raw = String(err.message ?? err);
+    const msg = /\b429\b|RESOURCE_EXHAUSTED|quota/i.test(raw)
+      ? `The AI model refused for quota/rate reasons. Wait a minute and retry; if it persists, check the model name (GEMINI_MODEL) and your AI Studio quota. Details: ${raw.slice(0, 300)}`
+      : /\b404\b|NOT_FOUND|not found|is not supported/i.test(raw)
+      ? `The model "${process.env.GEMINI_MODEL || "gemini-flash-latest"}" isn't available to this API key. Set GEMINI_MODEL in Vercel to a model listed in AI Studio (e.g. gemini-2.5-flash) and redeploy. Details: ${raw.slice(0, 200)}`
+      : raw.slice(0, 400);
     return fail(msg, 502);
   }
 }
