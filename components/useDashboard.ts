@@ -24,7 +24,13 @@ export const useDashboard = () => useContext(DC);
 
 export async function api(path: string, method: string, payload?: unknown) {
   const r = await fetch(path, { method, headers: { "Content-Type": "application/json" }, body: payload ? JSON.stringify(payload) : undefined });
-  const j = await r.json().catch(() => ({}));
-  if (!r.ok) throw new Error(j.error || r.statusText);
+  const text = await r.text();
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  let j: any = {};
+  try { j = text ? JSON.parse(text) : {}; } catch { /* non-JSON (e.g. a platform timeout page) */ }
+  if (!r.ok) {
+    const hint = r.status === 504 ? "The server timed out (the AI model took too long). Try again, or a shorter question." : `Request failed (HTTP ${r.status}).`;
+    throw new Error(String(j.error || hint) + (j.error ? "" : text && !text.trim().startsWith("<") ? ` ${text.slice(0, 200)}` : ""));
+  }
   return j;
 }
