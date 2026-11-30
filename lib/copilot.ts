@@ -170,12 +170,33 @@ type GenResult = { functionCalls?: FunctionCall[]; text?: string; candidates?: {
 type Generate = (contents: Content[], config: Record<string, unknown>) => Promise<GenResult>;
 
 export async function runCopilot(messages: { role: "user" | "assistant"; content: string }[], data: DataSet, asOf: string, generate?: Generate) {
-  const model = process.env.GEMINI_MODEL || "gemini-flash-latest";
+  // Models to try in order: the configured one, an optional fallback, then Google's "latest Flash" alias.
+  const models = [...new Set([process.env.GEMINI_MODEL, process.env.GEMINI_FALLBACK_MODEL, "gemini-flash-latest"].filter(Boolean) as string[])];
+  let model = models[0];
   if (!generate) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) throw Object.assign(new Error("The copilot isn't configured: set GEMINI_API_KEY on the server."), { code: "no_key" });
     const ai = new GoogleGenAI({ apiKey });
-    generate = (contents, config) => ai.models.generateContent({ model, contents, config }) as unknown as Promise<GenResult>;
+    const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+    // Retries temporary overloads (503/429/500) with backoff, then moves to the next model.
+    // A model that doesn't exist for this key (404) is skipped straight away.
+    generate = async (contents, config) => {
+      let last: unknown;
+      for (const m of models) {
+        for (let attempt = 0; attempt < 3; attempt++) {
+          try {
+            const r = (await ai.models.generateContent({ model: m, contents, config })) as unknown as GenResult;
+            model = m; return r;
+          } catch (e) {
+            last = e; const msg = String((e as Error)?.message ?? e);
+            if (/\b404\b|NOT_FOUND|no longer available|not supported/i.test(msg)) break;
+            if (!/\b(503|429|500)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand|INTERNAL/i.test(msg)) throw e;
+            await sleep(800 * 2 ** attempt);
+          }
+        }
+      }
+      throw last;
+    };
   }
   const contents: Content[] = messages.slice(-16).map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
   const config = { systemInstruction: systemPrompt(data, asOf), tools: [{ functionDeclarations: TOOL_DECLARATIONS }], temperature: 0.2 };
