@@ -1,6 +1,3 @@
--- CampusFest Growth Center schema. Paste into Supabase SQL editor and run once.
--- Source tables keep the dataset's columns unchanged; _row is a surrogate key so duplicate import rows can be stored as supplied.
-
 create table if not exists event (
   _row bigserial primary key,
   event_name text,
@@ -134,8 +131,6 @@ create index if not exists registrations_registration_id_idx on registrations (r
 create index if not exists registration_history_history_id_idx on registration_history (history_id);
 create index if not exists checkins_event_id_idx on checkins (event_id);
 
--- The app talks to Supabase only from its server routes with the service-role key.
--- Row Level Security on, with no policies: the public anon key can read or write nothing.
 alter table event enable row level security;
 alter table targets enable row level security;
 alter table campaigns enable row level security;
