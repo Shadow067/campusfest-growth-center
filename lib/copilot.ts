@@ -1,5 +1,5 @@
 import "server-only";
-import { GoogleGenAI, type Content, type FunctionCall } from "@google/genai";
+import { FunctionCallingConfigMode, GoogleGenAI, ThinkingLevel, type Content, type FunctionCall } from "@google/genai";
 import { alerts, campaignMetrics, overview, registrationPace, snapshot, weeklyTrend, type TrendMetric } from "./metrics";
 import { calculate, QUERY_TABLES, runQuery, type QueryInput } from "./query";
 import type { DataSet } from "./types";
@@ -163,57 +163,83 @@ HOW TO ANSWER
 5. Recommendations should name what to scale, change or stop, why (numbers), and the expected effect stated as an estimate with its assumption.
 6. To act, use propose_task / propose_task_update / propose_plan_change. These only create a proposal the user confirms in the UI — say "I've prepared it; confirm below to save it." Never claim something was saved. Propose actions only when the user asks for one or agrees to your suggestion, unless one is clearly the natural next step.
 7. Money is INR (₹, Indian grouping e.g. ₹1,23,456). Percentages to one decimal place at most.
-8. You can't change source data (spend, registrations, check-ins) yourself; the user edits those on the Data page.`;
+8. Be efficient: you have about 40 seconds. get_campaign_metrics (all campaigns) answers most performance questions in one call. Request independent tools together in the same step. Aim for 1–3 steps, then answer.
+9. You can't change source data (spend, registrations, check-ins) yourself; the user edits those on the Data page.`;
 }
 
 type GenResult = { functionCalls?: FunctionCall[]; text?: string; candidates?: { content?: Content }[] };
 type Generate = (contents: Content[], config: Record<string, unknown>) => Promise<GenResult>;
 
+const THINKING: Record<string, ThinkingLevel> = { minimal: ThinkingLevel.MINIMAL, low: ThinkingLevel.LOW, medium: ThinkingLevel.MEDIUM, high: ThinkingLevel.HIGH };
+
 export async function runCopilot(messages: { role: "user" | "assistant"; content: string }[], data: DataSet, asOf: string, generate?: Generate) {
+  // Vercel's free plan stops a request after ~60 s, so the whole answer must fit in a time budget.
+  const budgetMs = Number(process.env.COPILOT_BUDGET_MS) || 50000;
+  const deadline = Date.now() + budgetMs;
+  const left = () => deadline - Date.now();
   // Models to try in order: the configured one, an optional fallback, then Google's "latest Flash" alias.
   const models = [...new Set([process.env.GEMINI_MODEL, process.env.GEMINI_FALLBACK_MODEL, "gemini-flash-latest"].filter(Boolean) as string[])];
   let model = models[0];
+  let preferred = 0; // once a model answers, stick with it for the rest of this request
   if (!generate) {
     const apiKey = process.env.GEMINI_API_KEY;
     if (!apiKey) throw Object.assign(new Error("The copilot isn't configured: set GEMINI_API_KEY on the server."), { code: "no_key" });
     const ai = new GoogleGenAI({ apiKey });
     const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
-    // Retries temporary overloads (503/429/500) with backoff, then moves to the next model.
-    // A model that doesn't exist for this key (404) is skipped straight away.
+    // Retries temporary overloads (503/429/500) briefly, then moves to the next model; skips models that don't exist (404).
     generate = async (contents, config) => {
       let last: unknown;
-      for (const m of models) {
-        for (let attempt = 0; attempt < 3; attempt++) {
+      for (let mi = preferred; mi < models.length; mi++) {
+        const m = models[mi];
+        for (let attempt = 0; attempt < 2; attempt++) {
+          if (left() < 4000) throw Object.assign(new Error("time budget used up"), { code: "budget" });
+          const ctrl = new AbortController(); const timer = setTimeout(() => ctrl.abort(), Math.min(left() - 1500, 30000));
           try {
-            const r = (await ai.models.generateContent({ model: m, contents, config })) as unknown as GenResult;
-            model = m; return r;
+            const r = (await ai.models.generateContent({ model: m, contents, config: { ...config, abortSignal: ctrl.signal } })) as unknown as GenResult;
+            model = m; preferred = mi; return r;
           } catch (e) {
             last = e; const msg = String((e as Error)?.message ?? e);
+            if (ctrl.signal.aborted) break; // this model is too slow right now: try the next one
             if (/\b404\b|NOT_FOUND|no longer available|not supported/i.test(msg)) break;
             if (!/\b(503|429|500)\b|UNAVAILABLE|RESOURCE_EXHAUSTED|overloaded|high demand|INTERNAL/i.test(msg)) throw e;
-            await sleep(800 * 2 ** attempt);
-          }
+            await sleep(600 * (attempt + 1));
+          } finally { clearTimeout(timer); }
         }
       }
-      throw last;
+      throw last ?? new Error("No model available");
     };
   }
   const contents: Content[] = messages.slice(-16).map((m) => ({ role: m.role === "assistant" ? "model" : "user", parts: [{ text: m.content }] }));
-  const config = { systemInstruction: systemPrompt(data, asOf), tools: [{ functionDeclarations: TOOL_DECLARATIONS }], temperature: 0.2 };
+  const level = THINKING[(process.env.GEMINI_THINKING || "low").toLowerCase()] ?? ThinkingLevel.LOW;
+  const config: Record<string, unknown> = { systemInstruction: systemPrompt(data, asOf), tools: [{ functionDeclarations: TOOL_DECLARATIONS }], temperature: 0.2, thinkingConfig: { thinkingLevel: level } };
   const trace: TraceItem[] = []; const proposals: Proposal[] = [];
-  for (let step = 0; step < 10; step++) {
-    const res = await generate(contents, config);
-    const calls: FunctionCall[] = res.functionCalls ?? [];
-    if (!calls.length) return { text: res.text ?? "(no answer)", trace, proposals, model };
-    contents.push(res.candidates?.[0]?.content ?? { role: "model", parts: calls.map((c) => ({ functionCall: c })) });
-    const parts = calls.map((c) => {
-      const args = (c.args ?? {}) as Record<string, unknown>;
-      let response: Record<string, unknown>;
-      try { const out = compact(executeTool(c.name!, args, data, asOf, proposals)); response = { result: out }; trace.push({ tool: c.name!, args, ok: true, preview: JSON.stringify(out).slice(0, 300) }); }
-      catch (e) { const msg = (e as Error).message; response = { error: msg }; trace.push({ tool: c.name!, args, ok: false, preview: msg }); }
-      return { functionResponse: { name: c.name, id: c.id, response } };
-    });
-    contents.push({ role: "user", parts });
+  const evidence = () => trace.filter((t) => t.ok).map((t) => `- ${t.tool}: ${t.preview.slice(0, 160)}`).join("\n");
+  try {
+    for (let step = 0; step < 6; step++) {
+      // Running low on time with evidence in hand: ask for the final answer without more tool calls.
+      const wrapUp = step > 0 && left() < 18000;
+      const cfg = wrapUp ? { ...config, toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.NONE } } } : config;
+      if (wrapUp) contents.push({ role: "user", parts: [{ text: "Time is nearly up: answer now from the tool results above. Say briefly if anything is left unchecked." }] });
+      const res = await generate(contents, cfg);
+      const calls: FunctionCall[] = wrapUp ? [] : res.functionCalls ?? [];
+      if (!calls.length) return { text: res.text ?? "(no answer)", trace, proposals, model };
+      contents.push(res.candidates?.[0]?.content ?? { role: "model", parts: calls.map((c) => ({ functionCall: c })) });
+      const parts = calls.map((c) => {
+        const args = (c.args ?? {}) as Record<string, unknown>;
+        let response: Record<string, unknown>;
+        try { const out = compact(executeTool(c.name!, args, data, asOf, proposals)); response = { result: out }; trace.push({ tool: c.name!, args, ok: true, preview: JSON.stringify(out).slice(0, 300) }); }
+        catch (e) { const msg = (e as Error).message; response = { error: msg }; trace.push({ tool: c.name!, args, ok: false, preview: msg }); }
+        return { functionResponse: { name: c.name, id: c.id, response } };
+      });
+      contents.push({ role: "user", parts });
+    }
+    const res = await generate(contents, { ...config, toolConfig: { functionCallingConfig: { mode: FunctionCallingConfigMode.NONE } } });
+    return { text: res.text ?? "(no answer)", trace, proposals, model };
+  } catch (e) {
+    // Out of time or the model is unavailable: return what was gathered instead of failing outright.
+    if (trace.length || proposals.length) {
+      return { text: `The AI model was too slow or busy to finish the write-up, so here is the evidence it gathered (open "Evidence" for details). Please ask again in a moment.\n${evidence()}`, trace, proposals, model };
+    }
+    throw e;
   }
-  return { text: "I ran out of analysis steps before finishing. Try a narrower question.", trace, proposals, model };
 }
